@@ -167,7 +167,7 @@ class CosmologicalModel(Model):
             logL_events = np.log(np.clip(ll, 1e-300, None)).sum()
 
             logL_sel = 0.0
-            if self.use_alpha:
+            if self.use_alpha is not False:
                 logL_sel = -self.N * np.log(self._alpha_eval(self.O.h, self.O.om))
 
             logL_GW = logL_events + logL_sel
@@ -208,7 +208,7 @@ usage="""\n\n %prog --config-file config.ini\n
     'random'               Default: 0.                                       Run a joint analysis with N events, randomly selected.
     'reduced_catalog'      Default: 0.                                       Select randomly only a fraction of the catalog (4 yrs of observation, hardcoded).
     'screen_output'        Default: 0.                                       Print the output on screen or save it into a file.
-    'sigma_pv'             Default: 0.0023.                                  Uncertainty associated to peculiar velocity value, equal to (vp / c), used in the computation of the GW redshift uncertainty (0.0015 in https://arxiv.org/abs/1703.01300).
+    'sigma_pv'             Default: 0.0023.                                  Uncertainty associated to peculiar velocity value, equal to (vp / c), used in the computation of the GW redshift uncertainty (assuming vp=700, consistent with the light cone used).
     'single_z_from_GW'     Default: 0.                                       Impose a single host for each GW having redshift equal to z_true. It works only if one_host_sel = 1.
     'snr_range'            Default: ''.                                      Impose low-high cutoffs in SNR. It can be a single number (lower limit) or a string with SNR_min and SNR_max separated by a comma.
     'snr_selection'        Default: 0.                                       Select in SNR the N loudest/faintest (N<0/N>0) events, where N=snr_selection.
@@ -218,11 +218,11 @@ usage="""\n\n %prog --config-file config.ini\n
     'z_gal_cosmo'          Default: 0.                                       If set to 1, read and use the cosmological redshift of the galaxies instead of the observed one.
     'z_gw_range'           Default: '1000.0'.                                Impose low-high cutoffs in redshift. It can be a single number (upper limit) or a string with z_min and z_max separated by a comma.
     # sampler settings
-    # 'nlive'                Default: 1000.                                    Number of live points.
-    # 'seed'                 Default: 0.                                       Random seed initialisation.
-    # 'pytorch_threads'      Default: 1.                                       Number of threads that pytorch can use.
-    # 'n_pool'               Default: None.                                    Threads for evaluating the likelihood.
-    # 'checkpoint_int'       Default: 21600.                                   Time interval between sampler periodic checkpoint in seconds. Defaut: 21600 (6h).
+    # 'nlive'              Default: 1000.                                    Number of live points.
+    # 'seed'               Default: 0.                                       Random seed initialisation.
+    # 'pytorch_threads'    Default: 1.                                       Number of threads that pytorch can use.
+    # 'n_pool'             Default: None.                                    Threads for evaluating the likelihood.
+    # 'checkpoint_int'     Default: 21600.                                   Time interval between sampler periodic checkpoint in seconds. Defaut: 21600 (6h).
 
 """
 
@@ -268,7 +268,7 @@ def main():
         'snr_selection': 0,
         'snr_threshold': 0.0,
         'truth_par': {"h": 0.673, "om": 0.315, "ol": 0.685},
-        'use_alpha': 0,
+        'use_alpha': '',
         'z_gal_cosmo': 0,
         'z_gw_range': "0.0",
         # sampler settings
@@ -455,22 +455,24 @@ def main():
 
         log.info(" | ".join(parts))
 
-    #FIXME:only snr_threshold 50, 80, 100 available for now
-    import h5py
-    with h5py.File("./sel_eff/alpha_grids.h5", "r") as f:
-        h_values = f["h_values"][:]
-        Om_values = f["Om_values"][:]
-        alpha_grid = f[f"alpha_thr{config_par['snr_threshold']}"][:]
+    # Only snr_threshold 50, 60, 70, 80, 90, 100 available
+    alpha = None
+    if config_par['use_alpha']:
+        import h5py
+        with h5py.File("./sel_eff/alpha_det_frac_emri.h5", "r") as f:
+            h_values = f["Grids/h_values"][:]
+            Om_values = f["Grids/Om_values"][:]
+            frac_data = f[f"Model_{config_par['use_alpha']}/"
+                          f"SNR_{config_par['snr_threshold']}/frac"][:]
 
-    i0 = np.argmin(np.abs(h_values - truths['h']))
-    j0 = np.argmin(np.abs(Om_values - truths['om']))
-    alpha_grid = alpha_grid / max(alpha_grid[i0, j0], 1e-12)
-
-    alpha = RegularGridInterpolator(
-        (h_values, Om_values),
-        np.clip(alpha_grid, 1e-12, None),
-        bounds_error=False,
-        fill_value=np.nan)
+        alpha = RegularGridInterpolator(
+            (h_values, Om_values),
+            np.clip(frac_data, 1e-12, None),
+            bounds_error=False,
+            fill_value=np.nan)
+        log.info("alpha function included in the analysis.")
+    else:
+        log.info("alpha function NOT included in the analysis.")
     
     log.info("\n%s\nnessai will be initialised with:", sep)
     log.info("  nlive:                   %s", config_par["nlive"])
@@ -531,11 +533,12 @@ def main():
             output_file.write(f.read())
             output_file.write(10*"\n")
     else:
-        log.info(f"Reading the .h5 file... from {outdir}")
+        log.info(f"Reading the .hdf5 file... from {outdir}")
         import h5py
-        filename = os.path.join(outdir,"raynest", "results.json")
+        filename = os.path.join(outdir, "nessai", "result.hdf5")
         h5_file = h5py.File(filename, 'r')
-        x = h5_file['combined'].get('posterior_samples')
+        x = h5_file['posterior_samples'][:]
+        h5_file.close()
 
     ###################################################################
     ###################          MAKE PLOTS         ###################
