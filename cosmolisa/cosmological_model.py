@@ -110,8 +110,14 @@ class CosmologicalModel(Model):
         self.galaxy_redshifts = np.hstack([self.hosts[e.ID][:,0] 
             for e in self.data]).copy(order='C')
 
-    def _alpha_eval(self, h, om):
-        a = float(self.alpha(np.array([h, om])))
+    def _alpha_point(self):
+        if ('w0' in self.model) or ('w1' in self.model):
+            return (self.O.w0, self.O.w1)
+        else:
+            return (self.O.h, self.O.om)
+
+    def _alpha_eval(self, x1, x2):
+        a = float(self.alpha((x1, x2))) # pass a tuple to RGI
         if not np.isfinite(a) or a <= 0.0:
             return 1e-12
         return a
@@ -151,6 +157,10 @@ class CosmologicalModel(Model):
             pass                
         self.O = cs.CosmologicalParameters(*cosmo_par)
 
+        if ('om' in self.model) and ('ol' in self.model):
+            raise ValueError("Model cannot include both 'om'"
+            " and 'ol' unless you intend non-flat cosmology.")
+
         if (self.event_class == 'dark_siren'):
             ll_vals = []
             for e in self.data:
@@ -166,16 +176,20 @@ class CosmologicalModel(Model):
             ll = np.asarray(ll_vals, dtype=float)
             logL_events = np.log(np.clip(ll, 1e-300, None)).sum()
 
-            logL_sel = 0.0
-            if self.use_alpha is not False:
-                logL_sel = -self.N * np.log(self._alpha_eval(self.O.h, self.O.om))
+            if self.use_alpha:
+                x1, x2 = self._alpha_point()
+                logL_sel = -self.N * np.log(self._alpha_eval(x1, x2))
+            else:
+                logL_sel = 0.0
 
             logL_GW = logL_events + logL_sel
 
         elif (self.event_class == 'MBHB'):
             ll_vals = [lk.lk_bright_single_event_trap(
-                    self.hosts[e.ID], e.dl, e.sigmadl, self.O,
-                    self.model_str, zmin=e.zmin, zmax=e.zmax)
+                    self.hosts[e.ID], e.dl_scat, e.sigmadl, self.O,
+                    self.model_str, 
+                    self.com_vol_mode,
+                    zmin=e.zmin, zmax=e.zmax)
                     for e in self.data]
             logL_GW = np.log(np.clip(ll_vals, 1e-300, None)).sum()
 
@@ -317,11 +331,10 @@ def main():
     log = logging.getLogger("cosmolisa")
     log.setLevel(logging.INFO)
 
-    # File handler (always write a log file)
+    # Write a log file.
     fh = logging.FileHandler(outdir / "run.log")
     fh.setLevel(logging.INFO)
 
-    # Optional console handler if screen_output is truthy
     ch = None
     if bool(config_par.get('screen_output', 0)):
         ch = logging.StreamHandler()
@@ -338,7 +351,6 @@ def main():
     sep = "=" * 24
     log.info("\n%s\nRunning cosmoLISA\n%s", sep, sep)
 
-    # Try to report nessai version if available
     try:
         import nessai 
         log.info("nessai version: %s", getattr(nessai, "__version__", "unknown"))
@@ -350,7 +362,6 @@ def main():
 
     # ---------------- config echo ----------------
     log.info("Reading config file: %s", str(config_path))
-    # Nicely formatted key/value dump (sorted by key for stable output)
     pretty_cfg = pformat(dict(sorted(config_par.items())), width=120, compact=True)
     log.info("Parsed configuration:\n%s", pretty_cfg)
 
@@ -369,7 +380,6 @@ def main():
     else:
         log.warning("Unexpected type for 'truth_par' in config: %r", type(user_truths))
 
-    # Pretty print to the log
     log.info("\n%s\nTruth cosmology parameters:\n%s", sep, sep)
     for key in sorted(truths):
         log.info("  %-10s : %s", key, truths[key])
@@ -384,7 +394,7 @@ def main():
     ### Reading the catalog according to the user's options.
     ###################################################################
 
-    # Choose between dark or bright siren analysis
+    # Choose between dark or bright siren analysis.
     if (config_par['event_class'] == "dark_siren"):
         events = readdata.read_dark_siren_event(
             config_par['data'],
@@ -420,22 +430,23 @@ def main():
     ### Modifying the event properties according to the user's options.
     ###################################################################
 
-    gal_interp = {}
-    for e in events:
-        z_grid, mixture = lk.build_interpolant(e)
-        z_grid = np.ascontiguousarray(z_grid, dtype=np.float64)
-        mixture = np.ascontiguousarray(mixture, dtype=np.float64)
-        gal_interp[str(e.ID)] = (z_grid, mixture)
-        log.info(f"Built interpolant for event {e.ID}")
+    if (config_par['event_class'] == "dark_siren"):
+        gal_interp = {}
+        for e in events:
+            z_grid, mixture = lk.build_interpolant(e)
+            z_grid = np.ascontiguousarray(z_grid, dtype=np.float64)
+            mixture = np.ascontiguousarray(mixture, dtype=np.float64)
+            gal_interp[str(e.ID)] = (z_grid, mixture)
+            log.info(f"Built interpolant for event {e.ID}")
+    else:
+        gal_interp = None
 
     events.sort(key=lambda e: e.ID)
-    # = sorted(events, key=lambda e: getattr(e, 'ID'))
 
     log.info("\n%s\nDetailed list of the %d selected event(s):\n%s",
             sep, len(events), sep)
 
     for e in events:
-        # Build pieces, then join with ' | ' so it stays readable
         parts = [
             f"ID: {e.ID:>3}",
             f"SNR: {e.snr:.2f}",
@@ -450,27 +461,46 @@ def main():
             f"zmax: {e.zmax:.5f}",
         ]
         if config_par['event_class'] == "MBHB":
-            # Append host redshift for bright sirens
+            # Append host redshift for bright sirens.
             parts.append(f"z_host: {e.potential_galaxy_hosts[0].redshift:.5f}")
 
         log.info(" | ".join(parts))
 
+    model_tokens = config_par['model'].split('+')
+    is_hom  = ('h' in model_tokens) or ('om' in model_tokens)
+    is_w0w1 = ('w0' in model_tokens) or ('w1' in model_tokens)
+    
     # Only snr_threshold 50, 60, 70, 80, 90, 100 available
+    # in the EMRI selection function file.
     alpha = None
     if config_par['use_alpha']:
         import h5py
-        with h5py.File("./sel_eff/alpha_det_frac_emri.h5", "r") as f:
-            h_values = f["Grids/h_values"][:]
-            Om_values = f["Grids/Om_values"][:]
-            frac_data = f[f"Model_{config_par['use_alpha']}/"
-                          f"SNR_{config_par['snr_threshold']}/frac"][:]
+        if is_hom:
+            with h5py.File("./sel_eff/alpha_det_frac_emri.h5", "r") as f:
+                h_values = f["Grids/h_values"][:]
+                Om_values = f["Grids/Om_values"][:]
+                frac_data = f[f"Model_{config_par['use_alpha']}/"
+                            f"SNR_{config_par['snr_threshold']}/frac"][:]
 
-        alpha = RegularGridInterpolator(
-            (h_values, Om_values),
-            np.clip(frac_data, 1e-12, None),
-            bounds_error=False,
-            fill_value=np.nan)
-        log.info("alpha function included in the analysis.")
+            alpha = RegularGridInterpolator(
+                (h_values, Om_values),
+                np.clip(frac_data, 1e-12, None),
+                bounds_error=False,
+                fill_value=np.nan)
+            log.info("alpha function included in the analysis.")
+        elif is_w0w1:
+            with h5py.File("./sel_eff/alpha_det_frac_emri_w0w1.h5", "r") as f:
+                w0_values = f["Grids/w0_values"][:]
+                w1_values = f["Grids/w1_values"][:]
+                frac_data = f[f"Model_{config_par['use_alpha']}/"
+                            f"SNR_{config_par['snr_threshold']}/frac"][:]
+
+            alpha = RegularGridInterpolator(
+                (w0_values, w1_values),
+                np.clip(frac_data, 1e-12, None),
+                bounds_error=False,
+                fill_value=np.nan)
+            log.info("DE alpha function included in the analysis.")        
     else:
         log.info("alpha function NOT included in the analysis.")
     

@@ -21,40 +21,56 @@ def lk_dark_single_event_trap(const double meandl,
                               const double zmin,
                               const double zmax,
                               const double[::1] z_grid,
-                              const double[::1] mixture,
+                              const double[:,::1] mixtures,
                               int vol_mode):
     """
-    Trapezoidal integration over z in [zmin, zmax] with galaxy prior from (z_grid, mixture).
-    Returns likelihood (not log). All heavy work is C-level; no Python in the loop.
+    Likelihood function for a single dark siren event.
+    Following the formalism of <arXiv:2603.23612>.
+    Use galaxy catalog data to compute the likelihood.
+
+   Trapezoidal integration over z in [zmin, zmax].
+
+    mixtures has shape (2, M), with
+      mixtures[0, :] = sum_j w^sky_ij * Gaussian_j(z) (numerator),
+      mixtures[1, :] = sum_j Gaussian_j(z) (denominator).
+    Returns likelihood. All heavy work is C-level. No Python in the loop.
     """
     cdef int N = 256 
     cdef double dz = (zmax - zmin) / N
     cdef double I = 0.0
     cdef double Z = 0.0
     cdef int i
-    cdef double z, w, dv, det
+    cdef double z, w, dv, det, zp_num, zp_den
+    cdef double weighted_prior, unweighted_prior
     cdef double z0 = z_grid[0]
     cdef double dz_grid = z_grid[1] - z_grid[0]
     cdef double inv_dz_grid = 1.0 / dz_grid
     cdef Py_ssize_t M = z_grid.shape[0]
+
+    if mixtures.shape[0] != 2 or mixtures.shape[1] != M:
+        raise ValueError("Expected mixtures with shape (2, len(z_grid))")
+
+    cdef const double[::1] weighted_mixture = mixtures[0]
+    cdef const double[::1] unweighted_mixture = mixtures[1]
 
     with nogil:
         for i in range(N + 1): # endpoints included
             z = zmin + i * dz
             w = 0.5 if (i == 0 or i == N) else 1.0
  
-            z_prior = lininterp_uniform(z, z0, inv_dz_grid, mixture, M)
-            if vol_mode == 0: # no comoving volume factor
-                zp_num = z_prior
-                zp_den = z_prior
-            elif vol_mode == 1: # com vol in numerator and denominator
+            weighted_prior = lininterp_uniform(z, z0, inv_dz_grid, weighted_mixture, M)
+            unweighted_prior = lininterp_uniform(z, z0, inv_dz_grid, unweighted_mixture, M)
+            if vol_mode == 0: # no com vol factor
+                zp_num = weighted_prior
+                zp_den = unweighted_prior
+            elif vol_mode == 1: # com vol in num and den
                 dv = omega._ComovingVolumeElement(z)
-                zp_num = z_prior * dv
-                zp_den = z_prior * dv
-            elif vol_mode == 2: # com vol only in numerator
+                zp_num = weighted_prior * dv
+                zp_den = unweighted_prior * dv
+            elif vol_mode == 2: # com vol only in num
                 dv = omega._ComovingVolumeElement(z)
-                zp_num = z_prior * dv
-                zp_den = z_prior
+                zp_num = weighted_prior * dv
+                zp_den = unweighted_prior
 
             det = _detector_term(z, meandl, sigmadl, omega)
 
@@ -93,11 +109,11 @@ def lk_bright_single_event_trap(const double[:,::1] hosts,
                             const double sigmadl,
                             CosmologicalParameters omega,
                             str model,
+                            int vol_mode,
                             const double zmin,
                             const double zmax):
-    """Likelihood function p( Di | O, M, I) for a single bright GW 
-    event of data Di assuming cosmological model M and parameters O.
-    Following the formalism of <arXiv:2102.01708>.
+    """Likelihood function for a single bright siren event.
+    Following the formalism of <arXiv:2603.23612>.
     Use EM host data to compute the likelihood.
     Parameters:
     ===============
@@ -113,70 +129,65 @@ def lk_bright_single_event_trap(const double[:,::1] hosts,
     """
 
     return _lk_bright_single_event_trap(hosts, meandl, sigmadl, omega,
-                                      model, zmin, zmax)
+                                      model, vol_mode, zmin, zmax)
 
 @cython.boundscheck(False)
 @cython.wraparound(False)
 @cython.nonecheck(False)
 @cython.cdivision(True)
 cdef double _lk_bright_single_event_trap(const double[:,::1] hosts,
-                            const double meandl,
-                            const double sigmadl,
-                            CosmologicalParameters omega,
-                            str model,
-                            const double zmin,
-                            const double zmax):
+                                         const double meandl,
+                                         const double sigmadl,
+                                         CosmologicalParameters omega,
+                                         str model,
+                                         int vol_mode,
+                                         const double zmin,
+                                         const double zmax):
 
-    cdef int i
-    cdef int N = 100
-    cdef double dz = (zmax-zmin)/N
-    cdef double z  = zmin + dz
-    cdef double I = (0.5
-        * (_lk_bright_single_event_integrand_trap(zmin, hosts, meandl,
-                                                sigmadl, omega, model)
-        + _lk_bright_single_event_integrand_trap(zmax, hosts, meandl,
-                                               sigmadl, omega, model)))
-    for i in range(1, N):
-        I += _lk_bright_single_event_integrand_trap(z, hosts, meandl,
-                                                  sigmadl, omega, model)
-        z += dz
-    return I*dz
+    cdef int i, N = 100
+    cdef double dz = (zmax - zmin) / N
+    cdef double z
+    cdef double I = 0.0
+    cdef double Z = 0.0
+    cdef double w
+    cdef double det, zp_num, zp_den, z_prior, dv
 
-@cython.boundscheck(False)
-@cython.wraparound(False)
-@cython.nonecheck(False)
-@cython.cdivision(True)
-cdef double _lk_bright_single_event_integrand_trap(
-                                        const double event_redshift,
-                                        const double[:,::1] hosts,
-                                        const double meandl,
-                                        const double sigmadl,
-                                        CosmologicalParameters omega,
-                                        str model) nogil:
+    # EM Gaussian params:
+    cdef double z_host = hosts[0,0]
+    cdef double sigma_z = hosts[0,1]
 
-    cdef double dl
-    cdef double L_EM = 0.0
-    cdef double L_detector = 0.0
-    cdef double sigma_z, score_z
-    cdef double OneOverSqrtTwoPi = M_SQRT1_2*0.5*M_2_SQRTPI
+    cdef double OneOverSqrtTwoPi = M_SQRT1_2 * 0.5 * M_2_SQRTPI
 
-    # GW likelihood: N(dl - meandl; sigmadl^2)
-    dl = omega._LuminosityDistance(event_redshift)
-    cdef double weak_lensing_error = _sigma_weak_lensing(event_redshift, dl)
-    cdef double SigmaSquared = sigmadl**2 + weak_lensing_error**2
-    cdef double SigmaNorm = OneOverSqrtTwoPi * 1/sqrt(SigmaSquared)
-    L_detector = (SigmaNorm * exp(-0.5*(dl-meandl)*(dl-meandl)
-                  / SigmaSquared))
+    with nogil:
+        for i in range(N + 1):  # include endpoints
+            z = zmin + i * dz
+            w = 0.5 if (i == 0 or i == N) else 1.0
 
-    # Redshift prior: N(z - zEM; sigmaz^2)
-    # Read sig_z_EM from EM data.
-    sigma_z = hosts[0,1]
+            z_prior = OneOverSqrtTwoPi * (1.0 / sigma_z)
+            z_prior *= exp(-0.5 * ((z - z_host) / sigma_z)
+                           * ((z - z_host) / sigma_z))
 
-    score_z = (event_redshift - hosts[0,0])/sigma_z
-    L_EM = (OneOverSqrtTwoPi * (1/sigma_z)
-                * exp(-0.5*score_z*score_z))
-    
-    return L_detector * L_EM
+            if vol_mode == 0:
+                zp_num = z_prior
+                zp_den = z_prior
+            elif vol_mode == 1:
+                dv = omega._ComovingVolumeElement(z)
+                zp_num = z_prior * dv
+                zp_den = z_prior * dv
+            else:  # vol_mode == 2
+                dv = omega._ComovingVolumeElement(z)
+                zp_num = z_prior * dv
+                zp_den = z_prior
+
+            det = _detector_term(z, meandl, sigmadl, omega)
+
+            I += w * det * zp_num
+            Z += w * zp_den
+
+    if Z <= 0.0:
+        return 0.0
+    # dz cancels in this ratio
+    return I / Z
 
 
 ##########################################################
@@ -219,8 +230,8 @@ cpdef build_interpolant(event):
     cdef double zmin = event.zmin
     cdef double zmax = event.zmax
 
-    z_grid = np.linspace(zmin, zmax, M, dtype=np.float64)    
-    mixture = np.zeros(M, dtype=np.float64)
+    z_grid = np.linspace(zmin, zmax, M, dtype=np.float64)
+    mixture = np.zeros((2, M), dtype=np.float64)
 
     cdef int i
     cdef double sigma_z, score_z, p_gal, z
@@ -233,8 +244,9 @@ cpdef build_interpolant(event):
         for i in range(M):
             z = z_grid[i]
             score_z = (z - gal.redshift) / sigma_z
-            p_gal = (gal.weight / (sqrt2pi * sigma_z)) * exp(-0.5 * score_z * score_z)
-            mixture[i] += p_gal
+            p_gal = (1.0 / (sqrt2pi * sigma_z)) * exp(-0.5 * score_z * score_z)
+            mixture[0, i] += gal.weight * p_gal # row 0 sky-weighted
+            mixture[1, i] += p_gal # row 1 unweighted
 
     return z_grid, mixture
 

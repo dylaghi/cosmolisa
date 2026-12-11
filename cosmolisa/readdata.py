@@ -323,18 +323,6 @@ def read_dark_siren_event(input_folder,
 
 def read_MBHB_event(input_folder, event_number=None, logger=None):
     """Read MBHB data to be passed to CosmologicalModel class.
-    #########################################################
-    If data is stored in two files:
-    The file ID.dat (no header) has a single row containing:
-    1-event ID
-    2-luminosity distance dL (Mpc) (scattered)
-    3-relative error on luminosity distance delta{dL}/dL 
-        (not including propagated z error)
-    The file ERRORBOX.dat (no header) contains:
-    1-event redshift 
-    2-absolute redshift error
-    #########################################################
-    If data is stored in a single file:
     The file ID.dat (with header) contains:
     1-z_true: the true binary redshift
     2-z_shifted: shifted redshift because of the error in the 
@@ -361,95 +349,67 @@ def read_MBHB_event(input_folder, event_number=None, logger=None):
     events_list = [f for f in all_files if "EVENT" in f]
     analysis_events = []
 
-    # Two-file format
-    try:
-        if event_number is None:
-            for k, ev in enumerate(events_list):
-                logger.info("Reading %d / %d", k+1, len(events_list))
-                with open(os.path.join(input_folder, ev, "ID.dat"), "r") as fh:
-                    event_id, dl, rel_sigmadl = fh.readline().split(None)
-                ID = int(event_id)
-                dl = float(dl)
-                sigmadl = float(rel_sigmadl) * dl
+    for k, ev in enumerate(events_list):
+        logger.info("Reading %d / %d", k + 1, len(events_list))
+        params = np.genfromtxt(
+            os.path.join(input_folder, ev, "ID.dat"),
+            names=True)
 
-                errbox = os.path.join(input_folder, ev, "ERRORBOX.dat")
-                try:
-                    redshift, d_redshift = np.loadtxt(errbox, unpack=True)
-                    redshift = np.atleast_1d(redshift)
-                    d_redshift = np.atleast_1d(d_redshift)
-                    weights = np.ones_like(redshift, dtype=float)
-                    zmin = np.maximum(redshift - 5.0 * d_redshift, 0.0)
-                    zmax = redshift + 5.0 * d_redshift
-                    analysis_events.append(Event(
-                        ID, dl, sigmadl, 1.0, 1.0,
-                        redshift, d_redshift, weights,
-                        float(zmin.min()), float(zmax.max()),
-                        -1.0, -1.0, -1.0, [0]
-                    ))
-                except Exception as e:
-                    logger.warning("Event %s (dL=%.3f, err=%.3f) has no hosts: %s",
-                                   event_id, dl, sigmadl, e)
-                    continue
-        else:
-            ev = events_list[event_number]
-            with open(os.path.join(input_folder, ev, "ID.dat"), "r") as fh:
-                event_id, dl, rel_sigmadl = fh.readline().split(None)
-            ID = int(event_id)
-            dl = float(dl)
-            sigmadl = float(rel_sigmadl) * dl
-            try:
-                redshift, d_redshift = np.loadtxt(os.path.join(input_folder, ev, "ERRORBOX.dat"), unpack=True)
-                redshift = np.atleast_1d(redshift)
-                d_redshift = np.atleast_1d(d_redshift)
-                weights = np.ones_like(redshift, dtype=float)
-                zmin = np.maximum(redshift - 10.0 * d_redshift, 0.0)
-                zmax = redshift + 10.0 * d_redshift
-                analysis_events = [Event(
-                    ID, dl, sigmadl, 1.0, 1.0,
-                    redshift, d_redshift, weights,
-                    float(zmin.min()), float(zmax.max()),
-                    -1.0, -1.0, -1.0, [0]
-                )]
-                logger.info("Selected event %s at dL=%.3f (err=%.3f), hosts=%d",
-                            event_id, dl, sigmadl, len(redshift))
-            except Exception as e:
-                logger.error("Event %s at dL=%.3f (err=%.3f) has no hosts: %s",
-                             event_id, dl, sigmadl, e)
-                return []
-    # One-file format
-    except Exception:
-        for k, ev in enumerate(events_list):
-            logger.info("Reading %d / %d", k+1, len(events_list))
-            params = np.genfromtxt(os.path.join(input_folder, ev, "ID.dat"), names=True)
-            ID = int(params["ID"])
-            dl = float(params["d_LGpc"]) * 1e3
-            sigmadl = float(params["sigma_dl_fisherGpc"]) * 1e3
-            redshift = np.atleast_1d(params["z_shifted"])
-            d_redshift = np.atleast_1d(params["error_z"])
-            snr = float(params["SNR"])
-            weights = np.ones_like(redshift, dtype=float)
-            zmin = np.maximum(redshift - 5.0 * d_redshift, 0.0)
-            zmax = redshift + 5.0 * d_redshift
-            analysis_events.append(Event(
-                ID, dl, sigmadl, 1.0, 1.0,
-                redshift, d_redshift, weights,
-                float(zmin.min()), float(zmax.max()),
-                snr, -1.0, -1.0, [0]
-            ))
+        ID = int(params["ID"])
+        z_true = float(params["z_true"])
+        z_shifted = float(params["z_shifted"])
+        error_z = float(params["error_z"])
+
+        # True dL [Gpc -> Mpc]
+        dl_true = float(params["d_LGpc"]) * 1e3
+        # Instrumental dL error from FIM [Gpc -> Mpc]
+        sigmadl_instr = float(params["sigma_dl_fisherGpc"]) * 1e3
+        # Weak-lensing error [same prescription as for the EMRI]
+        sigma_WL = (0.5 * 0.066 * dl_true *
+                    ((1.0 - (1.0 + z_true)**(-0.25)) / 0.25)**1.8)
+        delta_luminosity_distance = np.sqrt(sigmadl_instr**2 + sigma_WL**2)
+        dl_meas = float(np.random.normal(dl_true, delta_luminosity_distance))
+
+        redshift = np.atleast_1d(z_shifted)
+        d_redshift = np.atleast_1d(error_z)
+        weights = np.ones_like(redshift, dtype=float)
+
+        zmin = np.maximum(redshift - 5.0 * d_redshift, 0.0)
+        zmax = redshift + 5.0 * d_redshift
+        snr = float(params["SNR"]) if "SNR" in params.dtype.names else -1.0
+
+        analysis_events.append(Event(
+            ID=ID,
+            dl=dl_true,
+            dl_scat=dl_meas,         
+            sigmadl=sigmadl_instr,   
+            dl_true_host=dl_true,    
+
+            redshifts=redshift,      
+            dredshifts=d_redshift,
+            weights=weights,
+
+            zmin=float(zmin.min()),
+            zmax=float(zmax.max()),
+            snr=snr,
+
+            z_true=z_true,
+            z_cosmo_true_host=z_true 
+        ))
 
     logger.info("%d MBHB events loaded", len(analysis_events))
     return analysis_events
 
 
-
 def pick_random_events(events, number, logger=None):
     logger.info(f"\nSelecting {number} random events for joint analysis.")
     if (number >= len(events)):
-        logger.info(f"Required {number} random events, but the catalog has only"
-              f" {len(events)}. Running on {len(events)} events.")
+        logger.info(f"Required {number} random events, but the catalog has"
+              f" only {len(events)}. Running on {len(events)} events.")
         number = len(events)
     events = np.random.choice(events, size=number, replace=False)
     return events
+
 
 def sample_from_pdf(x, pdf, N_draws):
     """Generate samples from a PDF through the inversion method.
